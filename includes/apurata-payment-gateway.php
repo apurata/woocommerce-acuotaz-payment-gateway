@@ -326,8 +326,15 @@ class WC_Apurata_Payment_Gateway extends WC_Payment_Gateway
             $payload['request'] = [
                 'url'     => $apiContext['url'] ?? '',
                 'method'  => $apiContext['method'] ?? '',
-                'data'    => $apiContext['request_body'] ?? null,
-                'headers' => array_map(fn($h) => array_map('trim', explode(':', $h, 2)), $apiContext['request_headers'] ?? []),
+                // Body and Authorization header stay out of Sentry: the body carries the
+                // customer's data (POST /pos/order/create) and the header the store token.
+                'headers' => array_map(
+                    fn($h) => array_map('trim', explode(':', $h, 2)),
+                    array_values(array_filter(
+                        $apiContext['request_headers'] ?? [],
+                        fn($h) => stripos($h, 'Authorization:') !== 0
+                    ))
+                ),
             ];
             $payload['contexts']['response'] = [
                 'status_code' => $httpCode,
@@ -430,6 +437,11 @@ class WC_Apurata_Payment_Gateway extends WC_Payment_Gateway
             apurata_log('Apurata sólo soporta currency=PEN. Currency actual=' . $currency);
             return true;
         }
+        if (empty($this->secret_token)) {
+            // process_payment cannot create the order without the store token
+            apurata_log('Apurata necesita el Secret Token configurado');
+            return true;
+        }
 
         if (!$talkToApurata) {
             // The following checks require to talk to Apurata
@@ -510,58 +522,82 @@ class WC_Apurata_Payment_Gateway extends WC_Payment_Gateway
         );
     }
 
-    public function process_payment($order_id)
+    /**
+     * Body for POST /pos/order/create. Carries the same fields that versions up to 0.4.6
+     * sent by URL to the public route, with the customer_data__X params inside customer_data.
+     */
+    public function build_order_payload($order)
     {
-        global $APURATA_DOMAIN;
-        $order = wc_get_order($order_id);
-
-        $redirect_url = $APURATA_DOMAIN . '/pos/crear-orden-y-continuar';
-
-        $redirect_url = add_query_arg(array(
-            'order_id' => urlencode($order->get_id()),
-            'pos_client_id' => urlencode($this->client_id),
-            'amount' => urlencode($order->get_total()),
-            'url_redir_on_canceled' => urlencode(wc_get_checkout_url()),
-            'url_redir_on_rejected' => urlencode(wc_get_checkout_url()),
-            'url_redir_on_success' => urlencode($this->get_return_url($order)),
-            'customer_data__customer_id' => urlencode($order->get_customer_id()),
-            'customer_data__billing_company' => urlencode($order->get_billing_company()),
-            'customer_data__shipping_company' => urlencode($order->get_shipping_company()),
-            'customer_data__email' => urlencode($order->get_billing_email()),
-            'customer_data__phone' => urlencode($order->get_billing_phone()),
-            'customer_data__billing_address_1' => urlencode($order->get_billing_address_1()),
-            'customer_data__billing_address_2' => urlencode($order->get_billing_address_2()),
-            'customer_data__billing_first_name' => urlencode($order->get_billing_first_name()),
-            'customer_data__billing_last_name' => urlencode($order->get_billing_last_name()),
-            'customer_data__billing_city' => urlencode($order->get_billing_city()),
-            'customer_data__shipping_address_1' => urlencode($order->get_shipping_address_1()),
-            'customer_data__shipping_address_2' => urlencode($order->get_shipping_address_2()),
-            'customer_data__shipping_first_name' => urlencode($order->get_shipping_first_name()),
-            'customer_data__shipping_last_name' => urlencode($order->get_shipping_last_name()),
-            'customer_data__shipping_city' => urlencode($order->get_shipping_city()),
-            'customer_data__session_id' => urlencode($this->session_id),
-        ), $redirect_url);
+        $customer_data = array(
+            'customer_id' => $order->get_customer_id(),
+            'billing_company' => $order->get_billing_company(),
+            'shipping_company' => $order->get_shipping_company(),
+            'email' => $order->get_billing_email(),
+            'phone' => $order->get_billing_phone(),
+            'billing_address_1' => $order->get_billing_address_1(),
+            'billing_address_2' => $order->get_billing_address_2(),
+            'billing_first_name' => $order->get_billing_first_name(),
+            'billing_last_name' => $order->get_billing_last_name(),
+            'billing_city' => $order->get_billing_city(),
+            'shipping_address_1' => $order->get_shipping_address_1(),
+            'shipping_address_2' => $order->get_shipping_address_2(),
+            'shipping_first_name' => $order->get_shipping_first_name(),
+            'shipping_last_name' => $order->get_shipping_last_name(),
+            'shipping_city' => $order->get_shipping_city(),
+            'session_id' => $this->session_id,
+        );
 
         // Add dni if it exists
         $dni = WC()->checkout->get_value($this->get_dni_field_id());
         if ($dni) {
-            $redirect_url = add_query_arg(array(
-                'customer_data__dni' => urlencode($dni),
-            ), $redirect_url);
+            $customer_data['dni'] = $dni;
         }
 
         // Add last_name_m if it exists
         $last_name_m = get_post_meta($order->get_id(), "billing_apmaterno", true);
         if ($last_name_m) {
-            $redirect_url = add_query_arg(array(
-                'customer_data__billing_last_name_m' => urlencode($last_name_m),
-            ), $redirect_url);
+            $customer_data['billing_last_name_m'] = $last_name_m;
         }
 
-        // Return thankyou redirect
+        // Apurata validates order_id and every customer_data value as strings
+        return array(
+            'order_id' => (string) $order->get_id(),
+            'pos_client_id' => $this->client_id,
+            'amount' => (string) $order->get_total(),
+            'url_redir_on_canceled' => wc_get_checkout_url(),
+            'url_redir_on_rejected' => wc_get_checkout_url(),
+            'url_redir_on_success' => $this->get_return_url($order),
+            'customer_data' => array_map('strval', $customer_data),
+        );
+    }
+
+    public function process_payment($order_id)
+    {
+        $order = wc_get_order($order_id);
+
+        // The store server creates the order with its token, and the customer goes to the
+        // redirect_to link that Apurata returns. Up to 0.4.6 the customer was sent to the public
+        // route /pos/crear-orden-y-continuar with the order in the URL, which anyone who knew
+        // the client_id could also call.
+        $apiContext = $this->make_curl_to_apurata('POST', '/pos/order/create', $this->build_order_payload($order));
+        $response = $apiContext['response_json'];
+        if ($apiContext['http_code'] != 200 || empty($response->redirect_to)) {
+            // Never fall back to the public route: Apurata only accepts it from stores that
+            // still run an old version of this plugin.
+            $order->add_order_note(sprintf(
+                __('aCuotaz: no se pudo crear la orden de financiamiento (HTTP %s)', APURATA_TEXT_DOMAIN),
+                $apiContext['http_code']
+            ));
+            wc_add_notice(
+                __('No pudimos conectar con aCuotaz. Intenta de nuevo o elige otro medio de pago.', APURATA_TEXT_DOMAIN),
+                'error'
+            );
+            return array('result' => 'failure');
+        }
+
         return array(
             'result'   => 'success',
-            'redirect' => $redirect_url
+            'redirect' => $response->redirect_to
         );
     }
 
