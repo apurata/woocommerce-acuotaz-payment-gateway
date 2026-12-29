@@ -326,8 +326,15 @@ class WC_Apurata_Payment_Gateway extends WC_Payment_Gateway
             $payload['request'] = [
                 'url'     => $apiContext['url'] ?? '',
                 'method'  => $apiContext['method'] ?? '',
-                'data'    => $apiContext['request_body'] ?? null,
-                'headers' => array_map(fn($h) => array_map('trim', explode(':', $h, 2)), $apiContext['request_headers'] ?? []),
+                // Body and Authorization header stay out of Sentry: the body carries the
+                // customer's data (POST /pos/order/create) and the header the store token.
+                'headers' => array_map(
+                    fn($h) => array_map('trim', explode(':', $h, 2)),
+                    array_values(array_filter(
+                        $apiContext['request_headers'] ?? [],
+                        fn($h) => stripos($h, 'Authorization:') !== 0
+                    ))
+                ),
             ];
             $payload['contexts']['response'] = [
                 'status_code' => $httpCode,
